@@ -308,15 +308,23 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
       m_bitstream = new CBitstreamConverter();
       m_bitstream->Open(m_hints.codec, m_hints.extradata.GetData(), m_hints.extradata.GetSize(), true);
 
-      // check for hevc-hvcC and convert to h265-annex-b
       if (m_hints.extradata && !m_hints.cryptoSession)
       {
-        if (m_bitstream && aml_support_dolby_vision())
+        if (aml_support_dolby_vision())
         {
-          enum DOVIMode convertDovi = static_cast<enum DOVIMode>(CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
-              CSettings::SETTING_VIDEOPLAYER_CONVERTDOVI));
           bool user_dv_disable = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
               CSettings::SETTING_COREELEC_AMLOGIC_DV_DISABLE);
+          enum DOVIMode convertDovi = static_cast<enum DOVIMode>(CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+              CSettings::SETTING_VIDEOPLAYER_CONVERTDOVI));
+
+          if (!user_dv_disable && CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+                  CSettings::SETTING_COREELEC_AMLOGIC_DV_LED) == AML_DV_TV_LED)
+          {
+            m_bitstream->SetDoviZeroLevel5(
+                CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                    CSettings::SETTING_COREELEC_AMLOGIC_DOVIZEROLEVEL5));
+          }
+
           if ((m_hints.dovi.dv_profile == 4 || m_hints.dovi.dv_profile == 7) && (convertDovi > DOVIMode::MODE_LOSSLESS) && !user_dv_disable)
           {
             CLog::Log(LOGINFO, "{}::{} - HEVC bitstream profile {} will be converted to profile {}", __MODULE_NAME__, __FUNCTION__,

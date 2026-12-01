@@ -22,13 +22,6 @@
 
 #include <algorithm>
 
-extern "C"
-{
-#ifdef HAVE_LIBDOVI
-#include <libdovi/rpu_parser.h>
-#endif
-}
-
 enum {
   AVC_NAL_SLICE=1,
   AVC_NAL_DPA,
@@ -278,55 +271,6 @@ static bool has_sei_recovery_point(const uint8_t *p, const uint8_t *end)
   return false;
 }
 
-#ifdef HAVE_LIBDOVI
-// The returned data must be freed with `dovi_data_free`
-// May be NULL if no conversion was done
-static const DoviData* convert_dovi_rpu_nal(uint8_t* buf, uint32_t nal_size, int mode)
-{
-  DoviRpuOpaque* rpu = dovi_parse_unspec62_nalu(buf, nal_size);
-  const DoviRpuDataHeader* header = dovi_rpu_get_header(rpu);
-  const DoviData* rpu_data = NULL;
-
-  if (header && header->guessed_profile == 7)
-  {
-    int ret = dovi_convert_rpu_with_mode(rpu, mode);
-    if (ret < 0)
-      goto done;
-
-    rpu_data = dovi_write_unspec62_nalu(rpu);
-  }
-
-done:
-  dovi_rpu_free_header(header);
-  dovi_rpu_free(rpu);
-
-  return rpu_data;
-}
-
-static enum ELType get_dovi_el_type(uint8_t* buf, uint32_t nal_size)
-{
-  DoviRpuOpaque* rpu = dovi_parse_unspec62_nalu(buf, nal_size);
-  const DoviRpuDataHeader* header = dovi_rpu_get_header(rpu);
-  enum ELType el_type = ELType::TYPE_NONE;
-
-  if (header && (header->guessed_profile == 4 || header->guessed_profile == 7))
-  {
-    if (header->el_type)
-    {
-      if (StringUtils::EqualsNoCase(header->el_type, "FEL"))
-        el_type = ELType::TYPE_FEL;
-      else if (StringUtils::EqualsNoCase(header->el_type, "MEL"))
-        el_type = ELType::TYPE_MEL;
-    }
-  }
-
-  dovi_rpu_free_header(header);
-  dovi_rpu_free(rpu);
-
-  return el_type;
-}
-#endif
-
 ////////////////////////////////////////////////////////////////////////////////////////////
 /////////////////////////////////////////////////////////////////////////////////////////////
 CBitstreamParser::CBitstreamParser() = default;
@@ -395,6 +339,7 @@ CBitstreamConverter::CBitstreamConverter()
   m_convert_dovi = DOVIMode::MODE_NONE;
   m_removeDovi = false;
   m_removeHdr10Plus = false;
+  m_setDoviZeroLevel5 = false;
   m_dovi_el_type = ELType::TYPE_NONE;
   m_combine = false;
 }
@@ -650,28 +595,20 @@ bool CBitstreamConverter::Convert(uint8_t *pData, int iSize)
               {
                 const uint8_t *nalu_62_data = buf;
 #ifdef HAVE_LIBDOVI
-                const DoviData* rpu_data = NULL;
-#endif
-                if (m_convert_dovi != DOVIMode::MODE_NONE)
+                const DoviData* rpu_data = processDoviRpu(buf, size);
+
+                if (rpu_data)
                 {
-#ifdef HAVE_LIBDOVI
-                  // Convert the RPU itself
-                  rpu_data = convert_dovi_rpu_nal(buf, size, m_convert_dovi);
-                  if (rpu_data)
-                  {
-                    nalu_62_data = rpu_data->data;
-                    size = rpu_data->len;
-                  }
-#endif
+                  nalu_62_data = rpu_data->data;
+                  size = rpu_data->len;
                 }
+#endif
 
                 BitstreamAllocAndCopy(&m_convertBuffer, &offset, nalu_62_data, size, nal_type);
 
 #ifdef HAVE_LIBDOVI
                 if (rpu_data)
                   dovi_data_free(rpu_data);
-
-                m_dovi_el_type = get_dovi_el_type((uint8_t *)nalu_62_data, size);
 #endif
               }
               else
@@ -840,29 +777,20 @@ bool CBitstreamConverter::Convert(uint8_t *pData_bl, int iSize_bl, uint8_t *pDat
       {
         const uint8_t *nalu_62_data = buf;
 #ifdef HAVE_LIBDOVI
-        const DoviData* rpu_data = NULL;
-#endif
+        const DoviData* rpu_data = processDoviRpu(buf, size);
 
-        if (m_convert_dovi != DOVIMode::MODE_NONE)
+        if (rpu_data)
         {
-#ifdef HAVE_LIBDOVI
-          // Convert the RPU itself
-          rpu_data = convert_dovi_rpu_nal(buf, size, m_convert_dovi);
-          if (rpu_data)
-          {
-            nalu_62_data = rpu_data->data;
-            size = rpu_data->len;
-          }
-#endif
+          nalu_62_data = rpu_data->data;
+          size = rpu_data->len;
         }
+#endif
 
         BitstreamAllocAndCopy(&m_convertBuffer, &offset, nalu_62_data, size, nal_type);
 
 #ifdef HAVE_LIBDOVI
         if (rpu_data)
           dovi_data_free(rpu_data);
-
-        m_dovi_el_type = get_dovi_el_type((uint8_t *)nalu_62_data, size);
 #endif
       }
       else
@@ -1266,15 +1194,13 @@ bool CBitstreamConverter::BitstreamConvert(uint8_t* pData, int iSize, uint8_t **
         }
       }
 
-      if (write_buf && (m_convert_dovi != DOVIMode::MODE_NONE || m_dovi_el_type == ELType::TYPE_NONE))
+      if (write_buf)
       {
         if (unit_type == HEVC_NAL_UNSPEC62)
         {
 #ifdef HAVE_LIBDOVI
           // Convert the RPU itself
-          if (m_convert_dovi != DOVIMode::MODE_NONE)
-            rpu_data = convert_dovi_rpu_nal(buf, nal_size, m_convert_dovi);
-          m_dovi_el_type = get_dovi_el_type(buf, nal_size);
+          rpu_data = processDoviRpu(buf, nal_size);
           if (rpu_data)
           {
             buf_to_write = rpu_data->data;
@@ -1955,3 +1881,64 @@ bool CBitstreamConverter::h264_sequence_header(const uint8_t *data, const uint32
 
     return changed;
 }
+
+#ifdef HAVE_LIBDOVI
+// Processes Dolby Vision RPU
+//   - Converts to set profile if `m_convert_dovi` is not mode MODE_NONE
+//   - Sets level 5 metadata to 0 offsets if `m_setDoviZeroLevel5` is enabled
+//   - Updates `m_dovi_el_type` according to the current header
+//
+// The returned data must be freed with `dovi_data_free`
+// May be NULL if no processing was done or if parsing errored
+const DoviData* CBitstreamConverter::processDoviRpu(uint8_t* buf, uint32_t nal_size)
+{
+  DoviRpuOpaque* rpu = dovi_parse_unspec62_nalu(buf, nal_size);
+  const DoviRpuDataHeader* header = dovi_rpu_get_header(rpu);
+  const DoviData* rpu_data = NULL;
+
+  int ret = 0;
+  bool processed = false;
+
+  if (!header)
+  {
+    dovi_rpu_free(rpu);
+    return rpu_data;
+  }
+
+  if (m_dovi_el_type == ELType::TYPE_NONE && header->el_type &&
+      (header->guessed_profile == 4 || header->guessed_profile == 7))
+  {
+    if (StringUtils::EqualsNoCase(header->el_type, "FEL"))
+      m_dovi_el_type = ELType::TYPE_FEL;
+    else if (StringUtils::EqualsNoCase(header->el_type, "MEL"))
+      m_dovi_el_type = ELType::TYPE_MEL;
+  }
+
+  if (m_convert_dovi != DOVIMode::MODE_NONE && header->guessed_profile == 7)
+  {
+    ret = dovi_convert_rpu_with_mode(rpu, m_convert_dovi);
+    if (ret < 0)
+      goto done;
+
+    processed = true;
+  }
+
+  if (m_setDoviZeroLevel5)
+  {
+    ret = dovi_rpu_set_active_area_offsets(rpu, 0, 0, 0, 0);
+    if (ret < 0)
+      goto done;
+
+    processed = true;
+  }
+
+  if (processed)
+    rpu_data = dovi_write_unspec62_nalu(rpu);
+
+done:
+  dovi_rpu_free_header(header);
+  dovi_rpu_free(rpu);
+
+  return rpu_data;
+}
+#endif

@@ -771,7 +771,7 @@ CUPnPServer* CUPnP::CreateServer(int port /* = 0 */)
                   "/")
           .ToString();
 
-  device->m_ModelName = "Kodi";
+  device->m_ModelName = "CoreELEC";
   device->m_ModelNumber = CSysInfo::GetVersion().c_str();
   device->m_ModelDescription = "Kodi - Media Server";
   device->m_ModelURL = "https://kodi.masqcryptos.com/";
@@ -865,7 +865,7 @@ CUPnPRenderer* CUPnP::CreateRenderer(int port /* = 0 */)
                       CSettings::SETTING_SERVICES_WEBSERVERPORT),
                   "/")
           .ToString();
-  device->m_ModelName = "Kodi";
+  device->m_ModelName = "CoreELEC";
   device->m_ModelNumber = CSysInfo::GetVersion().c_str();
   device->m_ModelDescription = "Kodi - Media Renderer";
   device->m_ModelURL = "https://kodi.masqcryptos.com/";

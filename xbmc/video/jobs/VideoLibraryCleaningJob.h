@@ -33,8 +33,11 @@ public:
 
   \param[in] paths Set with database IDs of paths to be cleaned
   \param[in] progressBar Progress bar to be used to display the cleaning progress
+  \param[in] showDialog Whether to ask before removing an unavailable source
   */
-  CVideoLibraryCleaningJob(const std::set<int>& paths, CGUIDialogProgressBarHandle* progressBar);
+  CVideoLibraryCleaningJob(const std::set<int>& paths,
+                            CGUIDialogProgressBarHandle* progressBar,
+                            bool showDialog = false);
   ~CVideoLibraryCleaningJob() override;
 
   // specialization of CJob

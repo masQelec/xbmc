@@ -40,9 +40,16 @@ bool CPosixDirectory::GetDirectory(const CURL& url, CFileItemList &items)
   if (!dir)
     return false;
 
-  struct dirent* entry;
-  while ((entry = readdir(dir)) != NULL)
+  int readError;
+  for (;;)
   {
+    errno = 0;
+    const auto* entry = readdir(dir);
+    if (!entry)
+    {
+      readError = errno;
+      break;
+    }
     if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
       continue;
 
@@ -95,7 +102,7 @@ bool CPosixDirectory::GetDirectory(const CURL& url, CFileItemList &items)
     items.Add(pItem);
   }
   closedir(dir);
-  return true;
+  return readError == 0;
 }
 
 bool CPosixDirectory::Create(const CURL& url)

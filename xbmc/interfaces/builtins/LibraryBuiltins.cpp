@@ -324,7 +324,10 @@ static int UpdateLibrary(const std::vector<std::string>& params)
   else if (StringUtils::EqualsNoCase(params[0], "video"))
   {
     if (CVideoLibraryQueue::GetInstance().IsScanningLibrary())
-      CVideoLibraryQueue::GetInstance().StopLibraryScanning();
+    {
+      if (userInitiated)
+        CVideoLibraryQueue::GetInstance().StopLibraryScanning();
+    }
     else
       CVideoLibraryQueue::GetInstance().ScanLibrary(params.size() > 1 ? params[1] : "", false,
                                                     userInitiated);

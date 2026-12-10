@@ -23,6 +23,7 @@
 #include "dialogs/GUIDialogKaiToast.h"
 #include "dialogs/GUIDialogProgress.h"
 #include "dialogs/GUIDialogYesNo.h"
+#include "messaging/helpers/DialogHelper.h"
 #include "filesystem/Directory.h"
 #include "filesystem/File.h"
 #include "filesystem/MultiPathDirectory.h"
@@ -57,6 +58,7 @@
 #include "video/VideoManagerTypes.h"
 #include "video/VideoThumbLoader.h"
 
+#include <stdexcept>
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -9946,7 +9948,24 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
                                    const std::set<int>& paths,
                                    bool showProgress)
 {
-  CGUIDialogProgress* progress = NULL;
+  CleanDatabase(handle, paths, showProgress, [] { return false; });
+}
+
+void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
+                                   const std::set<int>& paths,
+                                   bool interactive,
+                                   const std::function<bool()>& cancelled)
+{
+  const char* result = "failed";
+  bool transaction = false;
+  const auto announceResult = [](const char* status)
+  {
+    CVariant data{CVariant::VariantTypeObject};
+    data["status"] = status;
+    const auto announcements = CServiceBroker::GetAnnouncementManager();
+    announcements->Announce(ANNOUNCEMENT::VideoLibrary, "OnCleanResult", data);
+    announcements->Announce(ANNOUNCEMENT::VideoLibrary, "OnCleanFinished");
+  };
   try
   {
     if (nullptr == m_pDB)
@@ -9966,23 +9985,44 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
       handle->SetTitle(g_localizeStrings.Get(700));
       handle->SetText("");
     }
-    else if (showProgress)
+    // The scan queue serializes library jobs, but other clients can edit media
+    // while we check the filesystem. Recheck the identities used by the plan
+    // under the writer lock, ignoring bookmarks, settings and play counts.
+    const auto identities = [this]()
     {
-      progress = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogProgress>(
-          WINDOW_DIALOG_PROGRESS);
-      if (progress)
+      std::vector<std::string> rows;
+      for (const char* query : {
+               "SELECT idFile,idPath,strFileName FROM files ORDER BY idFile",
+               "SELECT idPath,idParentPath,strPath,strContent,strSettings,strHash,exclude "
+               "FROM path ORDER BY idPath",
+               "SELECT idMovie,idFile,c23 FROM movie ORDER BY idMovie",
+               "SELECT idEpisode,idFile,idShow FROM episode ORDER BY idEpisode",
+               "SELECT idMVideo,idFile,c14 FROM musicvideo ORDER BY idMVideo",
+               "SELECT idFile,idMedia,media_type FROM videoversion ORDER BY idFile",
+               "SELECT idShow,idPath FROM tvshowlinkpath ORDER BY idShow,idPath",
+           })
       {
-        progress->SetHeading(CVariant{700});
-        progress->SetLine(0, CVariant{""});
-        progress->SetLine(1, CVariant{313});
-        progress->SetLine(2, CVariant{330});
-        progress->SetPercentage(0);
-        progress->Open();
-        progress->ShowProgressBar(true);
+        if (!m_pDS2->query(query))
+          throw std::runtime_error("Unable to read cleanup identities");
+        while (!m_pDS2->eof())
+        {
+          std::string row;
+          for (int i = 0; i < m_pDS2->field_count(); ++i)
+          {
+            const auto& value = m_pDS2->fv(i);
+            const auto text = value.get_asString();
+            row += value.get_isNull() ? "-" : std::to_string(text.size()) + ":" + text;
+          }
+          rows.emplace_back(std::move(row));
+          m_pDS2->next();
+        }
+        m_pDS2->close();
+        rows.emplace_back();
       }
-    }
-
-    BeginTransaction();
+      return rows;
+    };
+    const auto planned = identities();
+    bool unavailable = false;
 
     // find all the files
     std::string sql = "SELECT files.idFile, files.strFileName, path.strPath FROM files "
@@ -10005,10 +10045,42 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
       VECSOURCES videoSources(*CMediaSourceSettings::GetInstance().GetSources("video"));
       CServiceBroker::GetMediaManager().GetRemovableDrives(videoSources);
 
+      const int directoryFlags = DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_NO_FILE_INFO |
+                                 DIR_FLAG_GET_HIDDEN | DIR_FLAG_BYPASS_CACHE;
+      const auto directoryMissing = [directoryFlags](std::string directory,
+                                                      const CMediaSource& source)
+      {
+        // Only a successful ancestor listing inside a configured source can
+        // prove a directory absent. Never walk above an offline source root.
+        for (const auto& root : source.vecPaths)
+        {
+          std::string child = directory;
+          while (URIUtils::PathHasParent(child, root) && !URIUtils::PathEquals(child, root, true))
+          {
+            const std::string parent = URIUtils::GetParentPath(child);
+            if (parent.empty() || parent == child)
+              break;
+            CFileItemList children;
+            if (CDirectory::GetDirectory(parent, children, "", directoryFlags))
+            {
+              for (int i = 0; i < children.Size(); ++i)
+                if (URIUtils::PathEquals(children.Get(i)->GetPath(), child, true))
+                  return false;
+              return true;
+            }
+            child = parent;
+          }
+        }
+        return false;
+      };
+
       int total = m_pDS2->num_rows();
       int current = 0;
       std::string lastDir;
-      bool gotDir = true;
+      bool gotDir = false;
+      bool missingDir = false;
+      CFileItemList items;
+      items.SetFastLookup(true);
 
       while (!m_pDS2->eof())
       {
@@ -10039,8 +10111,8 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
         {
           // Only consider keeping this file if not optical and belonging to a (matching) source
           bool bIsSource;
-          if (!URIUtils::IsOnDVD(fullPath) &&
-              CUtil::GetMatchingSource(fullPath, videoSources, bIsSource) >= 0)
+          const int sourceIndex = CUtil::GetMatchingSource(fullPath, videoSources, bIsSource);
+          if (!URIUtils::IsOnDVD(fullPath) && sourceIndex >= 0)
           {
             const std::string pathDir = URIUtils::GetDirectory(fullPath);
 
@@ -10048,38 +10120,28 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
             if (lastDir != pathDir)
             {
               lastDir = pathDir;
-              CFileItemList items; // Dummy list
-              gotDir = CDirectory::GetDirectory(pathDir, items, "",
-                                                DIR_FLAG_NO_FILE_DIRS | DIR_FLAG_NO_FILE_INFO);
+              items.Clear();
+              gotDir = CDirectory::GetDirectory(pathDir, items, "", directoryFlags);
+              missingDir = !gotDir && directoryMissing(pathDir, videoSources[sourceIndex]);
             }
 
-            // Keep existing files
-            if (gotDir && CFile::Exists(fullPath, true))
-              del = false;
+            // A failed listing says nothing about whether an item exists.
+            unavailable |= !gotDir && !missingDir;
+            del = missingDir || (gotDir && !items.Contains(fullPath) &&
+                                 !CFile::Exists(fullPath, false));
           }
         }
         if (del)
           filesToTestForDelete += m_pDS2->fv("files.idFile").get_asString() + ",";
 
-        if (handle == NULL && progress != NULL)
+        if (cancelled())
         {
-          int percentage = current * 100 / total;
-          if (percentage > progress->GetPercentage())
-          {
-            progress->SetPercentage(percentage);
-            progress->Progress();
-          }
-          if (progress->IsCanceled())
-          {
-            progress->Close();
-            m_pDS2->close();
-            CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
-                                                               "OnCleanFinished");
-            return;
-          }
+          m_pDS2->close();
+          announceResult("cancelled");
+          return;
         }
-        else if (handle != NULL)
-          handle->SetPercentage(current * 100 / (float)total);
+        if (handle)
+          handle->SetPercentage(current * 100 / static_cast<float>(total));
 
         m_pDS2->next();
         current++;
@@ -10113,19 +10175,72 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
         StringUtils::TrimRight(filesToTestForDelete, ",");
 
         movieIDs = CleanMediaType(MediaTypeMovie, filesToTestForDelete, pathsDeleteDecisions,
-                                  filesToDelete, !showProgress);
+                                  filesToDelete, !interactive);
         episodeIDs = CleanMediaType(MediaTypeEpisode, filesToTestForDelete, pathsDeleteDecisions,
-                                    filesToDelete, !showProgress);
+                                    filesToDelete, !interactive);
         musicVideoIDs = CleanMediaType(MediaTypeMusicVideo, filesToTestForDelete,
-                                       pathsDeleteDecisions, filesToDelete, !showProgress);
+                                       pathsDeleteDecisions, filesToDelete, !interactive);
         videoVersionIDs = CleanMediaType(MediaTypeVideoVersion, filesToTestForDelete,
-                                         pathsDeleteDecisions, filesToDelete, !showProgress);
+                                         pathsDeleteDecisions, filesToDelete, !interactive);
       }
 
-      if (progress != NULL)
+      CLog::Log(LOGDEBUG, LOGDATABASE,
+                "{}: Cleaning paths that don't exist and have content set...", __FUNCTION__);
+      sql = "SELECT path.idPath, path.strPath, path.idParentPath FROM path "
+            "WHERE NOT ((strContent IS NULL OR strContent = '') "
+            "AND (strSettings IS NULL OR strSettings = '') "
+            "AND (strHash IS NULL OR strHash = '') "
+            "AND (exclude IS NULL OR exclude != 1))";
+      m_pDS2->query(sql);
+      std::string strIds;
+      while (!m_pDS2->eof())
       {
-        progress->SetPercentage(100);
-        progress->Progress();
+        auto pathsDeleteDecision = pathsDeleteDecisions.find(m_pDS2->fv(0).get_asInt());
+        // Check if we have a decision for the parent path
+        auto pathsDeleteDecisionByParent = pathsDeleteDecisions.find(m_pDS2->fv(2).get_asInt());
+        std::string path = m_pDS2->fv(1).get_asString();
+
+        bool exists = false;
+        if (URIUtils::IsPlugin(path))
+        {
+          SScanSettings settings;
+          bool foundDirectly = false;
+          ScraperPtr scraper = GetScraperForPath(path, settings, foundDirectly);
+          if (scraper && CPluginDirectory::CheckExists(TranslateContent(scraper->Content()), path))
+            exists = true;
+        }
+        else if (pathsDeleteDecision == pathsDeleteDecisions.end())
+        {
+          bool sourceName;
+          const int sourceIndex = CUtil::GetMatchingSource(path, videoSources, sourceName);
+          exists = sourceIndex < 0 || CDirectory::Exists(path, false) ||
+                   !directoryMissing(path, videoSources[sourceIndex]);
+        }
+
+        if (((pathsDeleteDecision != pathsDeleteDecisions.end() && pathsDeleteDecision->second) ||
+             (pathsDeleteDecision == pathsDeleteDecisions.end() && !exists)) &&
+            ((pathsDeleteDecisionByParent != pathsDeleteDecisions.end() &&
+              pathsDeleteDecisionByParent->second) ||
+             (pathsDeleteDecisionByParent == pathsDeleteDecisions.end())))
+          strIds += m_pDS2->fv(0).get_asString() + ",";
+
+        m_pDS2->next();
+      }
+      m_pDS2->close();
+
+      if (cancelled())
+      {
+        announceResult("cancelled");
+        return;
+      }
+
+      BeginTransaction();
+      transaction = true;
+      if (planned != identities())
+      {
+        RollbackTransaction();
+        announceResult("retry");
+        return;
       }
 
       if (!filesToDelete.empty())
@@ -10177,48 +10292,10 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
         m_pDS->exec(sql);
       }
 
-      CLog::Log(LOGDEBUG, LOGDATABASE,
-                "{}: Cleaning paths that don't exist and have content set...", __FUNCTION__);
-      sql = "SELECT path.idPath, path.strPath, path.idParentPath FROM path "
-            "WHERE NOT ((strContent IS NULL OR strContent = '') "
-            "AND (strSettings IS NULL OR strSettings = '') "
-            "AND (strHash IS NULL OR strHash = '') "
-            "AND (exclude IS NULL OR exclude != 1))";
-      m_pDS2->query(sql);
-      std::string strIds;
-      while (!m_pDS2->eof())
-      {
-        auto pathsDeleteDecision = pathsDeleteDecisions.find(m_pDS2->fv(0).get_asInt());
-        // Check if we have a decision for the parent path
-        auto pathsDeleteDecisionByParent = pathsDeleteDecisions.find(m_pDS2->fv(2).get_asInt());
-        std::string path = m_pDS2->fv(1).get_asString();
-
-        bool exists = false;
-        if (URIUtils::IsPlugin(path))
-        {
-          SScanSettings settings;
-          bool foundDirectly = false;
-          ScraperPtr scraper = GetScraperForPath(path, settings, foundDirectly);
-          if (scraper && CPluginDirectory::CheckExists(TranslateContent(scraper->Content()), path))
-            exists = true;
-        }
-        else
-          exists = CDirectory::Exists(path, false);
-
-        if (((pathsDeleteDecision != pathsDeleteDecisions.end() && pathsDeleteDecision->second) ||
-             (pathsDeleteDecision == pathsDeleteDecisions.end() && !exists)) &&
-            ((pathsDeleteDecisionByParent != pathsDeleteDecisions.end() &&
-              pathsDeleteDecisionByParent->second) ||
-             (pathsDeleteDecisionByParent == pathsDeleteDecisions.end())))
-          strIds += m_pDS2->fv(0).get_asString() + ",";
-
-        m_pDS2->next();
-      }
-      m_pDS2->close();
-
       if (!strIds.empty())
       {
-        sql = PrepareSQL("DELETE FROM path WHERE idPath IN (%s)",
+        sql = PrepareSQL("DELETE FROM path WHERE idPath IN (%s) AND NOT EXISTS "
+                         "(SELECT 1 FROM files WHERE files.idPath=path.idPath)",
                          StringUtils::TrimRight(strIds, ",").c_str());
         m_pDS->exec(sql);
         sql = "DELETE FROM tvshowlinkpath "
@@ -10309,7 +10386,9 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
             "WHERE NOT EXISTS (SELECT 1 FROM movie WHERE movie.idSet = sets.idSet)";
       m_pDS->exec(sql);
 
-      CommitTransaction();
+      if (!CommitTransaction())
+        throw std::runtime_error("Unable to commit video cleanup");
+      transaction = false;
 
       if (handle)
         handle->SetTitle(g_localizeStrings.Get(331));
@@ -10339,16 +10418,15 @@ void CVideoDatabase::CleanDatabase(CGUIDialogProgressBarHandle* handle,
       for (const auto& i : videoVersionIDs)
         AnnounceRemove(MediaTypeVideoVersion, i, true);
     }
+    result = unavailable ? "unavailable" : "completed";
   }
   catch (...)
   {
     CLog::Log(LOGERROR, "{} failed", __FUNCTION__);
-    RollbackTransaction();
+    if (transaction)
+      RollbackTransaction();
   }
-  if (progress)
-    progress->Close();
-
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnCleanFinished");
+  announceResult(result);
 }
 
 std::vector<int> CVideoDatabase::CleanMediaType(const std::string &mediaType, const std::string &cleanableFileIDs,
@@ -10440,19 +10518,13 @@ std::vector<int> CVideoDatabase::CleanMediaType(const std::string &mediaType, co
             del = false;
           else
           {
-            CGUIDialogYesNo* pDialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO);
-            if (pDialog != NULL)
-            {
-              CURL sourceUrl(sourcePath);
-              pDialog->SetHeading(CVariant{15012});
-              pDialog->SetText(CVariant{StringUtils::Format(g_localizeStrings.Get(15013),
-                                                            sourceUrl.GetWithoutUserDetails())});
-              pDialog->SetChoice(0, CVariant{15015});
-              pDialog->SetChoice(1, CVariant{15014});
-              pDialog->Open();
-
-              del = !pDialog->IsConfirmed();
-            }
+            const CURL sourceUrl(sourcePath);
+            using namespace KODI::MESSAGING::HELPERS;
+            del = ShowYesNoDialogText(
+                      CVariant{15012},
+                      CVariant{StringUtils::Format(g_localizeStrings.Get(15013),
+                                                  sourceUrl.GetWithoutUserDetails())},
+                      CVariant{15015}, CVariant{15014}) == DialogResponse::CHOICE_NO;
           }
         }
 

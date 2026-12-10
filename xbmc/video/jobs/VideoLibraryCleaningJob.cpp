@@ -17,10 +17,12 @@ CVideoLibraryCleaningJob::CVideoLibraryCleaningJob(const std::set<int>& paths /*
     m_showDialog(showDialog)
 { }
 
-CVideoLibraryCleaningJob::CVideoLibraryCleaningJob(const std::set<int>& paths, CGUIDialogProgressBarHandle* progressBar)
+CVideoLibraryCleaningJob::CVideoLibraryCleaningJob(const std::set<int>& paths,
+                                                   CGUIDialogProgressBarHandle* progressBar,
+                                                   bool showDialog)
   : CVideoLibraryProgressJob(progressBar),
     m_paths(paths),
-    m_showDialog(false)
+    m_showDialog(showDialog)
 { }
 
 CVideoLibraryCleaningJob::~CVideoLibraryCleaningJob() = default;
@@ -40,6 +42,7 @@ bool CVideoLibraryCleaningJob::operator==(const CJob* job) const
 
 bool CVideoLibraryCleaningJob::Work(CVideoDatabase &db)
 {
-  db.CleanDatabase(GetProgressBar(), m_paths, m_showDialog);
+  db.CleanDatabase(GetProgressBar(), m_paths, m_showDialog,
+                   [this] { return CVideoLibraryJob::ShouldCancel(0, 0); });
   return true;
 }

@@ -11,6 +11,8 @@
 #include "GUIUserMessages.h"
 #include "ServiceBroker.h"
 #include "Util.h"
+#include "dialogs/GUIDialogExtendedProgressBar.h"
+#include "guilib/LocalizeStrings.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "video/jobs/VideoLibraryCleaningJob.h"
@@ -67,16 +69,16 @@ bool CVideoLibraryQueue::IsScanningLibrary() const
 void CVideoLibraryQueue::StopLibraryScanning()
 {
   std::unique_lock<CCriticalSection> lock(m_critical);
-  VideoLibraryJobMap::const_iterator scanningJobs = m_jobs.find("VideoLibraryScanningJob");
-  if (scanningJobs == m_jobs.end())
-    return;
-
-  // get a copy of the scanning jobs because CancelJob() will modify m_scanningJobs
-  VideoLibraryJobs tmpScanningJobs(scanningJobs->second.begin(), scanningJobs->second.end());
-
-  // cancel all scanning jobs
-  for (VideoLibraryJobs::const_iterator job = tmpScanningJobs.begin(); job != tmpScanningJobs.end(); ++job)
-    CancelJob(*job);
+  // CancelJob mutates the queue, so take a copy of the entries first.
+  VideoLibraryJobs jobs;
+  for (const char* type : {"VideoLibraryScanningJob", "VideoLibraryCleaningJob"})
+  {
+    const auto found = m_jobs.find(type);
+    if (found != m_jobs.end())
+      jobs.insert(found->second.begin(), found->second.end());
+  }
+  for (auto* job : jobs)
+    CancelJob(job);
   Refresh();
 }
 
@@ -109,17 +111,14 @@ bool CVideoLibraryQueue::CleanLibrary(const std::set<int>& paths /* = std::set<i
 
 bool CVideoLibraryQueue::CleanLibraryModal(const std::set<int>& paths /* = std::set<int>() */)
 {
-  // we can't perform a modal library cleaning if other jobs are running
   if (IsRunning())
     return false;
 
-  m_modal = true;
-  m_cleaning = true;
-  CVideoLibraryCleaningJob cleaningJob(paths, true);
-  cleaningJob.DoWork();
-  m_cleaning = false;
-  m_modal = false;
-  Refresh();
+  // Access to slow media belongs on the worker, even for an interactive clean.
+  auto* progress = CServiceBroker::GetGUI()->GetWindowManager()
+                       .GetWindow<CGUIDialogExtendedProgressBar>(WINDOW_DIALOG_EXT_PROGRESS);
+  auto* handle = progress ? progress->GetHandle(g_localizeStrings.Get(700)) : nullptr;
+  AddJob(new CVideoLibraryCleaningJob(paths, handle, true));
 
   return true;
 }

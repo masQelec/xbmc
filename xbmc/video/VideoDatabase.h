@@ -15,6 +15,7 @@
 #include "utils/SortUtils.h"
 #include "utils/UrlOptions.h"
 
+#include <functional>
 #include <memory>
 #include <set>
 #include <utility>
@@ -858,6 +859,10 @@ public:
   bool HasSets() const;
 
   void CleanDatabase(CGUIDialogProgressBarHandle* handle = NULL, const std::set<int>& paths = std::set<int>(), bool showProgress = true);
+  void CleanDatabase(CGUIDialogProgressBarHandle* handle,
+                     const std::set<int>& paths,
+                     bool interactive,
+                     const std::function<bool()>& cancelled);
 
   /*! \brief Add a file to the database, if necessary
    If the file is already in the database, we simply return its id.
